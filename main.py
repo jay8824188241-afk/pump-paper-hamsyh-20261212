@@ -1,101 +1,101 @@
-"""Second-Dip Recovery Scalper for the pump.fun 6h paper replay.
+"""Dip-and-reclaim trader for the pump.fun six-hour paper replay.
 
-Idea (deliberately not a breakout chaser and not an equal-weight holder):
-a coin must first prove it can attract real SOL, then pull back from its
-own local peak, then print a recovery uptick.  We buy that second dip --
-once per mint, never twice -- size inversely to how violent the dip was,
-and recycle the slot quickly with a take-profit / stop / trailing /
-stagnation exit ladder.  A pacing governor watches how many distinct
-coins have round-tripped and gradually relaxes the entry filter if the
-20-coin guardrail is at risk, so selectivity early never becomes a
-guardrail failure late.
+The bot keeps a short, deterministic price window for every curve it sees.
+A mint becomes buyable only after it has attracted real SOL, traded often
+enough to form a readable window, fallen materially from that window's
+high, and then reclaimed part of the fall with a rising final print.  Each
+mint is attempted at most once.  Positions leave on a profit target, a hard
+loss limit, a trailing fade, a maximum holding period, or stagnation.
 
-Everything is a pure function of the batches seen so far: no clock, no
-environment, no randomness, sorted iteration wherever order could leak.
+No clock, environment, randomness, or unordered iteration is used: replaying
+the same batches always yields the same orders.
 """
 
 import os
 import sys
+from collections import deque
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 
 import makefun_bot  # noqa: E402
 
-SOL = makefun_bot.LAMPORTS_PER_SOL
+LAMPORTS = makefun_bot.LAMPORTS_PER_SOL
 
-# --- entry filter -------------------------------------------------------
-MIN_REAL_SOL = 3.0          # curve must already hold this much real SOL
-MAX_REAL_SOL = 55.0         # ...but not be so mature the move is over
-MIN_TRADES = 10             # observed TradeEvents before we trust a curve
-MIN_OBSERVATIONS = 4        # price prints needed to define a local peak
-DIP_MIN = 0.07              # pullback from peak: at least 7% ...
-DIP_MAX = 0.34              # ...but a >34% collapse is a rug, not a dip
-RECOVERY_MIN = 0.012        # last print must bounce >=1.2% off the trough
-BASE_STAKE = int(0.22 * SOL)
-MIN_STAKE = int(0.015 * SOL)  # comfortably above the 0.01 SOL guardrail
-BUY_SLIPPAGE_BPS = 900
-SELL_SLIPPAGE_BPS = 1400
+WINDOW = 72                    # retained price prints per mint
+MIN_PRINTS = 6
+MIN_TRADES = 8
+MIN_REAL_LAMPORTS = 2 * LAMPORTS
+MAX_REAL_LAMPORTS = 70 * LAMPORTS
+DIP_LOW = 0.08                 # at least 8% below the window high
+DIP_HIGH = 0.35                # deeper than 35% reads as collapse, not a dip
+RECLAIM_MIN = 0.02             # and at least 2% back up from the low
+BASE_STAKE = int(0.24 * LAMPORTS)
+FLOOR_STAKE = int(0.02 * LAMPORTS)
+BUY_SLIPPAGE_BPS = 800
+SELL_SLIPPAGE_BPS = 1500
+MAX_CONCURRENT = 6
 
-# --- exit ladder --------------------------------------------------------
-TAKE_PROFIT = 0.24
-STOP_LOSS = -0.13
-TRAIL_ARM = 0.10            # trailing stop arms after +10% ...
-TRAIL_DROP = 0.085          # ...and fires on an 8.5% fade from the peak
-MAX_HOLD_SLOTS = 1600       # ~11 minutes at 400ms slots
-STAGNATION_SLOTS = 650      # dead money gets recycled early
-STAGNATION_BAND = 0.035
+TAKE_PROFIT = 0.26
+STOP_LOSS = -0.115
+TRAIL_ARM = 0.11
+TRAIL_FADE = 0.085
+MAX_HOLD_SLOTS = 1700
+STALE_SLOTS = 650
+STALE_BAND = 0.035
+CASH_RESERVE = int(0.05 * LAMPORTS)  # keep a fee buffer unspent
 
-# --- guardrail pacing ---------------------------------------------------
-TARGET_DISTINCT = 24        # aim past the 20-coin minimum, with margin
-PACE_START_SLOT = 9000      # governor only wakes up after this long
-PACE_SLOTS_PER_COIN = 1700  # expected distinct-coin cadence thereafter
+# Distinct-mint pacing: if turnover falls behind, widen the entry gate in
+# stages rather than discovering a shortfall near the end of the window.
+PACE_AFTER_SLOTS = 8000
+PACE_SLOTS_PER_MINT = 1600
+TARGET_MINTS = 24
 
 
-class CurveMemory:
-    """Rolling peak / trough / EWMA for one mint, updated per price print."""
+class Track:
+    """A bounded price window plus the slot it was first seen."""
 
-    __slots__ = ("peak", "trough", "ewma", "last", "prints", "first_slot")
+    __slots__ = ("prices", "first_slot", "last_slot")
 
     def __init__(self, price, slot):
-        self.peak = price
-        self.trough = price
-        self.ewma = price
-        self.last = price
-        self.prints = 1
+        self.prices = deque([price], maxlen=WINDOW)
         self.first_slot = slot
+        self.last_slot = slot
 
-    def update(self, price):
-        if price > self.peak:
-            self.peak = price
-            self.trough = price          # a new peak resets the dip clock
-        elif price < self.trough:
-            self.trough = price
-        self.ewma += 0.18 * (price - self.ewma)
-        self.last = price
-        self.prints += 1
+    def add(self, price, slot):
+        if slot == self.last_slot and self.prices:
+            self.prices[-1] = price
+        else:
+            self.prices.append(price)
+            self.last_slot = slot
 
-    @property
-    def dip(self):
-        return 1.0 - self.last / self.peak if self.peak > 0 else 0.0
+    def shape(self):
+        """Return (drawdown, reclaim, rising) for the current window."""
+        prices = list(self.prices)
+        high = max(prices)
+        high_at = prices.index(high)
+        low = min(prices[high_at:])
+        last = prices[-1]
+        if high <= 0 or low <= 0:
+            return 0.0, 0.0, False
+        drawdown = 1.0 - last / high
+        reclaim = last / low - 1.0
+        rising = len(prices) < 2 or last >= prices[-2]
+        return drawdown, reclaim, rising
 
-    @property
-    def bounce(self):
-        return self.last / self.trough - 1.0 if self.trough > 0 else 0.0
 
-
-class SecondDipBot:
+class DipReclaimBot:
     def __init__(self):
-        self.memory = {}        # mint -> CurveMemory (insertion ordered)
-        self.entries = {}       # mint -> dict(slot, peak_value_ratio)
-        self.traded = set()     # every mint ever bought: one shot each
-        self.sold = set()       # mints whose exit we have already sent
-        self.first_slot = None
-        self.order_seq = 0
+        self.tracks = {}
+        self.attempted = set()
+        self.exit_sent = set()
+        self.entry_slot = {}
+        self.best_ratio = {}
+        self.start_slot = None
+        self.counter = 0
 
-    # -- helpers ---------------------------------------------------------
-    def _next_id(self, prefix):
-        self.order_seq += 1
-        return f"{prefix}{self.order_seq}"
+    def _client_id(self, tag):
+        self.counter += 1
+        return "%s%d" % (tag, self.counter)
 
     @staticmethod
     def _price(curve):
@@ -104,11 +104,10 @@ class SecondDipBot:
         return curve.virtual_quote_reserves / curve.virtual_token_reserves
 
     def _observe(self, state, batch):
-        """Fold this batch's prints into per-mint memory; return touched mints."""
         touched = []
         seen = set()
-        for source in (batch["events"], batch["marks"]):
-            for item in source:
+        for group in (batch["events"], batch["marks"]):
+            for item in group:
                 mint = item["mint"]
                 if mint in seen:
                     continue
@@ -119,38 +118,42 @@ class SecondDipBot:
                 price = self._price(curve)
                 if price is None:
                     continue
-                mem = self.memory.get(mint)
-                if mem is None:
-                    self.memory[mint] = CurveMemory(price, state.slot)
+                track = self.tracks.get(mint)
+                if track is None:
+                    self.tracks[mint] = Track(price, state.slot)
                 else:
-                    mem.update(price)
+                    track.add(price, state.slot)
                 touched.append(mint)
-        # Bound memory on a long window: forget stale, unheld curves.
-        if len(self.memory) > 9000:
-            held = set(state.positions) | self.traded
-            for mint in list(self.memory)[:3000]:
-                if mint not in held:
-                    del self.memory[mint]
+        if len(self.tracks) > 12000:
+            keep = set(state.positions) | self.attempted
+            for mint in list(self.tracks)[:4000]:
+                if mint not in keep:
+                    del self.tracks[mint]
         return touched
 
-    def _behind_pace(self, slot):
-        """True when distinct-coin turnover lags the guardrail cadence."""
-        if self.first_slot is None or len(self.traded) >= TARGET_DISTINCT:
-            return False
-        elapsed = slot - self.first_slot
-        if elapsed < PACE_START_SLOT:
-            return False
-        expected = (elapsed - PACE_START_SLOT) // PACE_SLOTS_PER_COIN + 6
-        return len(self.traded) < expected
+    def _relaxation(self, slot):
+        """0 = strict gate, 1 = widened gate, 2 = liquidity-only gate."""
+        if self.start_slot is None or len(self.attempted) >= TARGET_MINTS:
+            return 0
+        elapsed = slot - self.start_slot
+        if elapsed < PACE_AFTER_SLOTS:
+            return 0
+        expected = 5 + (elapsed - PACE_AFTER_SLOTS) // PACE_SLOTS_PER_MINT
+        shortfall = expected - len(self.attempted)
+        if shortfall >= 4:
+            return 2
+        if shortfall >= 1:
+            return 1
+        return 0
 
-    # -- exits -----------------------------------------------------------
-    def _exit_orders(self, state):
+    def _exits(self, state):
         orders = []
-        pending_sells = {
-            p.order["mint"] for p in state.pending.values() if p.order["side"] == "sell"
-        }
+        pending_sell = set()
+        for pending in state.pending.values():
+            if pending.order["side"] == "sell":
+                pending_sell.add(pending.order["mint"])
         for mint in sorted(state.positions):
-            if mint in pending_sells or mint in self.sold:
+            if mint in pending_sell or mint in self.exit_sent:
                 continue
             holding = state.positions[mint]
             curve = state.curves.get(mint)
@@ -159,116 +162,121 @@ class SecondDipBot:
             price = self._price(curve)
             if price is None:
                 continue
-            # Mark-to-curve value vs what we actually paid (fees included
-            # in cost), haircut for the sell-side curve fee we will pay.
-            value = holding.token_amount * price * 0.987
-            ratio = value / holding.cost_lamports
-            entry = self.entries.setdefault(
-                mint, {"slot": state.slot, "peak_ratio": ratio}
-            )
-            entry["peak_ratio"] = max(entry["peak_ratio"], ratio)
-            held_for = state.slot - entry["slot"]
+            # Haircut the mark for the curve fee a sale will pay.
+            ratio = holding.token_amount * price * 0.987 / holding.cost_lamports
+            self.entry_slot.setdefault(mint, state.slot)
+            best = max(self.best_ratio.get(mint, ratio), ratio)
+            self.best_ratio[mint] = best
             gain = ratio - 1.0
-            fade = 1.0 - ratio / entry["peak_ratio"] if entry["peak_ratio"] > 0 else 0.0
-            reason = (
+            age = state.slot - self.entry_slot[mint]
+            fade = 1.0 - ratio / best if best > 0 else 0.0
+            should_exit = (
                 gain >= TAKE_PROFIT
                 or gain <= STOP_LOSS
-                or (entry["peak_ratio"] - 1.0 >= TRAIL_ARM and fade >= TRAIL_DROP)
-                or held_for >= MAX_HOLD_SLOTS
-                or (held_for >= STAGNATION_SLOTS and abs(gain) <= STAGNATION_BAND)
+                or (best - 1.0 >= TRAIL_ARM and fade >= TRAIL_FADE)
+                or age >= MAX_HOLD_SLOTS
+                or (age >= STALE_SLOTS and abs(gain) <= STALE_BAND)
             )
-            if reason:
-                self.sold.add(mint)
+            if should_exit:
+                self.exit_sent.add(mint)
                 orders.append({
                     "side": "sell",
-                    "client_id": self._next_id("x"),
+                    "client_id": self._client_id("s"),
                     "mint": mint,
                     "token_amount": holding.token_amount,
                     "max_slippage_bps": SELL_SLIPPAGE_BPS,
                 })
         return orders
 
-    # -- entries ---------------------------------------------------------
-    def _candidates(self, state, touched, relaxed):
-        scored = []
+    def _ranked(self, state, touched, level):
+        rows = []
+        pending_mints = set()
+        for pending in state.pending.values():
+            pending_mints.add(pending.order["mint"])
         for mint in touched:
-            if mint in self.traded or mint in state.positions:
+            if mint in self.attempted or mint in state.positions:
                 continue
-            if any(p.order["mint"] == mint for p in state.pending.values()):
+            if mint in pending_mints:
                 continue
             curve = state.curves.get(mint)
-            mem = self.memory.get(mint)
-            if curve is None or mem is None or curve.complete:
+            track = self.tracks.get(mint)
+            if curve is None or track is None or curve.complete:
                 continue
-            real_sol = curve.real_quote_reserves / SOL
             cap = state.max_buy_lamports(mint)
-            if cap < MIN_STAKE:
+            if cap < FLOOR_STAKE:
                 continue
-            if relaxed:
-                # Guardrail rescue mode: any liquid, still-trading curve
-                # we have not touched, preferring deeper real reserves.
-                if real_sol < 1.2 or curve.trades < 3:
+            real = curve.real_quote_reserves
+            drawdown, reclaim, rising = track.shape()
+            if level == 2:
+                if real < LAMPORTS or curve.trades < 3:
                     continue
-                scored.append((real_sol, mint, cap, 0.15))
-                continue
-            if not (MIN_REAL_SOL <= real_sol <= MAX_REAL_SOL):
-                continue
-            if curve.trades < MIN_TRADES or mem.prints < MIN_OBSERVATIONS:
-                continue
-            if not (DIP_MIN <= mem.dip <= DIP_MAX):
-                continue
-            if mem.bounce < RECOVERY_MIN:
-                continue
-            if mem.last < mem.ewma * 0.94:
-                continue  # still in freefall versus its own average
-            # Sweet spot is a 12-20% dip with a firm bounce and deep curve.
-            dip_quality = 1.0 - abs(mem.dip - 0.16) / 0.20
-            score = dip_quality * 2.0 + min(mem.bounce, 0.12) * 8.0 + min(real_sol, 30.0) / 30.0
-            scored.append((score, mint, cap, mem.dip))
-        scored.sort(key=lambda row: (-row[0], row[1]))
-        return scored
+                score = min(real, 40 * LAMPORTS) / LAMPORTS
+            elif level == 1:
+                if real < LAMPORTS * 3 // 2 or real > MAX_REAL_LAMPORTS:
+                    continue
+                if curve.trades < 4 or len(track.prices) < 4:
+                    continue
+                if not 0.03 <= drawdown <= 0.45 or reclaim < 0.005:
+                    continue
+                score = reclaim * 6.0 + min(real, 30 * LAMPORTS) / (30.0 * LAMPORTS)
+            else:
+                if not MIN_REAL_LAMPORTS <= real <= MAX_REAL_LAMPORTS:
+                    continue
+                if curve.trades < MIN_TRADES or len(track.prices) < MIN_PRINTS:
+                    continue
+                if not DIP_LOW <= drawdown <= DIP_HIGH:
+                    continue
+                if reclaim < RECLAIM_MIN or not rising:
+                    continue
+                # Prefer a mid-depth dip, a firm reclaim, and a deep curve.
+                dip_fit = 1.0 - abs(drawdown - 0.17) / 0.18
+                depth = min(real, 30 * LAMPORTS) / (30.0 * LAMPORTS)
+                score = dip_fit * 2.0 + min(reclaim, 0.15) * 7.0 + depth
+            rows.append((-score, mint, cap, drawdown))
+        rows.sort()
+        return rows
 
     def on_batch(self, state, batch):
-        if self.first_slot is None:
-            self.first_slot = state.slot
+        if self.start_slot is None:
+            self.start_slot = state.slot
         touched = self._observe(state, batch)
-        orders = self._exit_orders(state)
+        orders = self._exits(state)
 
         caps = state.hello["caps"]
-        room = caps["max_orders_per_batch"] - len(orders)
-        slots_free = caps["max_open_positions"] - state.committed_position_count()
-        # Exits sent this batch free their slot only once filled, so do
-        # not spend that room yet; committed count already reflects it.
-        free_cash = state.free_cash_lamports()
-        tx = state.tx_fee_lamports()
-        if room <= 0 or slots_free <= 0:
+        order_room = caps["max_orders_per_batch"] - len(orders)
+        position_room = min(caps["max_open_positions"], MAX_CONCURRENT)
+        position_room -= state.committed_position_count()
+        if order_room <= 0 or position_room <= 0:
             return orders
 
-        relaxed = self._behind_pace(state.slot)
-        for _score, mint, cap, dip in self._candidates(state, touched, relaxed):
-            if room <= 0 or slots_free <= 0:
+        cash = state.free_cash_lamports()
+        fee = state.tx_fee_lamports()
+        level = self._relaxation(state.slot)
+        for _neg_score, mint, cap, drawdown in self._ranked(state, touched, level):
+            if order_room <= 0 or position_room <= 0:
                 break
-            # Calmer dips earn a bigger stake; violent ones get clipped.
-            stake = int(BASE_STAKE * (1.15 - min(dip, 0.34)))
-            amount = max(MIN_STAKE, min(stake, cap))
-            if amount > cap or free_cash < amount + tx:
+            # Deeper dips get a smaller stake; calm ones get the full size.
+            scaled = int(BASE_STAKE * (1.12 - min(drawdown, 0.40)))
+            amount = min(cap, max(FLOOR_STAKE, scaled))
+            if amount > cap or cash < amount + fee + CASH_RESERVE:
                 continue
-            self.traded.add(mint)
-            self.entries[mint] = {"slot": state.slot, "peak_ratio": 1.0}
+            self.attempted.add(mint)
+            self.entry_slot[mint] = state.slot
+            self.best_ratio[mint] = 1.0
             orders.append({
                 "side": "buy",
-                "client_id": self._next_id("d"),
+                "client_id": self._client_id("b"),
                 "mint": mint,
                 "quote_lamports": amount,
                 "max_slippage_bps": BUY_SLIPPAGE_BPS,
             })
-            free_cash -= amount + tx
-            room -= 1
-            slots_free -= 1
+            cash -= amount + fee
+            order_room -= 1
+            position_room -= 1
         return orders
 
 
-_bot = SecondDipBot()
+_bot = DipReclaimBot()
 
 
 def on_batch(state, batch):
